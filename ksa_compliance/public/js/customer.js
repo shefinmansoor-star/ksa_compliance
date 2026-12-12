@@ -7,60 +7,44 @@ frappe.ui.form.on("Customer", {
     frm.set_df_property('custom_additional_ids', 'cannot_add_rows', 1);
   },
   refresh: function (frm) {
-    add_other_ids_if_new(frm);
+    // A row is added when there is a number to enter: opening a customer must not change it.
+    const field = frm.fields_dict.custom_additional_ids;
+    if (frm.is_dialog || !field || !field.grid || !frm.perm[0]?.write) return;
+    field.grid.add_custom_button(__("Add ID"), () => ask_customer_id(frm));
   },
 });
 
-function add_other_ids_if_new(frm) {
-  // TODO: update permissions for child doctype
-  if (frm.doc.custom_additional_ids.length === 0) {
-    var buyer_id_list = [];
-    buyer_id_list.push(
-      {
-        type_name: "Tax Identification Number",
-        type_code: "TIN",
-      },
-      {
-        type_name: "Commercial Registration Number",
-        type_code: "CRN",
-      },
-      {
-        type_name: "MOMRAH License",
-        type_code: "MOM",
-      },
-      {
-        type_name: "MHRSD License",
-        type_code: "MLS",
-      },
-      {
-        type_name: "700 Number",
-        type_code: "700",
-      },
-      {
-        type_name: "MISA License",
-        type_code: "SAG",
-      },
-      {
-        type_name: "National ID",
-        type_code: "NAT",
-      },
-      {
-        type_name: "GCC ID",
-        type_code: "GCC",
-      },
-      {
-        type_name: "Iqama",
-        type_code: "IQA",
-      },
-      {
-        type_name: "Passport ID",
-        type_code: "PAS",
-      },
-      {
-        type_name: "Other ID",
-        type_code: "OTH",
+function ask_customer_id(frm) {
+  const types = [
+    ["CRN", "Commercial Registration Number"],
+    ["TIN", "Tax Identification Number"],
+    ["700", "700 Number"],
+    ["NAT", "National ID"],
+    ["IQA", "Iqama"],
+    ["GCC", "GCC ID"],
+    ["PAS", "Passport ID"],
+    ["MOM", "MOMRAH License"],
+    ["MLS", "MHRSD License"],
+    ["SAG", "MISA License"],
+    ["OTH", "Other ID"],
+  ];
+  const options = types.map(([value, label]) => ({ value, label: __(label) }));
+  frappe.prompt(
+    [
+      { fieldname: "code", label: __("Type"), fieldtype: "Select", reqd: 1, default: "CRN", options },
+      { fieldname: "value", label: __("Number"), fieldtype: "Data", reqd: 1 },
+    ],
+    ({ code, value }) => {
+      let row = (frm.doc.custom_additional_ids || []).find((r) => r.type_code === code);
+      if (!row) {
+        row = frm.add_child("custom_additional_ids", {
+          type_name: types.find((type) => type[0] === code)[1],
+          type_code: code,
+        });
       }
-    );
-    frm.set_value("custom_additional_ids", buyer_id_list);
-  }
+      frappe.model.set_value(row.doctype, row.name, "value", value);
+      frm.refresh_field("custom_additional_ids");
+    },
+    __("Add ID")
+  );
 }

@@ -52,7 +52,7 @@ doctype_js = {
 # Svg Icons
 # ------------------
 # include app icons in desk
-app_include_icons = ['/assets/ksa_compliance/icons/module-icons.svg']
+app_include_icons = ['ksa_compliance/icons/module-icons.svg']
 
 # Home Pages
 # ----------

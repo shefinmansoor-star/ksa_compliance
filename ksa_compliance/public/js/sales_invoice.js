@@ -16,7 +16,8 @@ frappe.ui.form.on('Sales Invoice', {
         });
     },
     async refresh(frm) {
-        await set_zatca_integration_status(frm)
+        // ROCA local fix: an unsaved invoice has no status (the call failed with 404 and skipped the discount reasons)
+        if (!frm.is_new()) await set_zatca_integration_status(frm)
         await set_zatca_discount_reason(frm)
     },
 })

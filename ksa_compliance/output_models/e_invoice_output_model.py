@@ -772,9 +772,12 @@ class Einvoice:
         )
 
         if is_standard:
-            # TODO: Review this with business and finalize
+            # KSA-5 is the date of supply, never the payment due date
             self.get_date_value(
-                field_name='due_date', source_doc=self.sales_invoice_doc, xml_name='delivery_date', parent='invoice'
+                field_name=(frappe.get_hooks('zatca_supply_date_field') or ['posting_date'])[-1],
+                source_doc=self.sales_invoice_doc,
+                xml_name='delivery_date',
+                parent='invoice',
             )
 
         self.get_text_value(
