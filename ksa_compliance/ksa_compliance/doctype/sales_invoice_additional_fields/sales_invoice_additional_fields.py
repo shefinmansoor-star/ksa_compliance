@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import html
 import uuid
+from contextlib import contextmanager
 from io import BytesIO
 from typing import cast, Optional, Literal
 
@@ -326,9 +327,25 @@ class SalesInvoiceAdditionalFields(Document):
         if not token or not secret:
             return Err(f'Missing ZATCA token/secret for {self.name}')
 
-        integration_status = self._send_xml_via_api(
-            signed_xml, self.invoice_hash, invoice_type, settings.fatoora_server_url, token, secret
-        )
+        # ROCA (G5): ZATCA's answers are recorded durably the moment they arrive (`_journal_answer`). If an earlier
+        # attempt received a final answer but its transaction was lost (worker killed, database failure, conflict),
+        # apply that answer now instead of sending again: a repeat would only get "Duplicate" without the cleared XML.
+        answered = self._recorded_final_answer()
+        if answered:
+            integration_status = answered
+            self.integration_status = answered
+            self.last_attempt = now_datetime()
+        else:
+            integration_status = self._send_xml_via_api(
+                signed_xml, self.invoice_hash, invoice_type, settings.fatoora_server_url, token, secret
+            )
+            if integration_status == 'Duplicate':
+                # ZATCA already has this invoice. If one of our own attempts recorded its acceptance (with the
+                # cleared XML), that answer stands; a duplicate is never taken as cleared without that evidence.
+                accepted = self._recorded_final_answer(accepted_only=True)
+                if accepted:
+                    integration_status = accepted
+                    self.integration_status = accepted
 
         # Regardless of what happened, save the side effects of the API call.
         # Background jobs run as the invoice submitter; they often lack Write/Submit
@@ -568,7 +585,38 @@ class SalesInvoiceAdditionalFields(Document):
                 }
             ),
         )
-        integration_doc.insert(ignore_permissions=True)
+        try:
+            _journal_answer(integration_doc)
+        except Exception:
+            # The separate connection failed: record it in this transaction as before (not durable).
+            frappe.log_error(title='ZATCA answer not recorded durably', reference_doctype=self.doctype,
+                             reference_name=self.name)
+            integration_doc.insert(ignore_permissions=True)
+
+    def _recorded_final_answer(self, accepted_only: bool = False) -> Optional[str]:
+        """The final answer ZATCA already gave this record (recorded durably), if it was never applied to it.
+
+        Read on a separate connection (the latest committed answers, no locks): this transaction's snapshot may
+        predate them. Accepted answers come first: an acceptance (with the cleared XML) outranks a later
+        "Duplicate" for the same invoice. "Corrected" records were re-generated: earlier answers never apply."""
+        if self.integration_status not in ('Ready For Batch', 'Resend', 'Duplicate'):
+            return None
+        final = ['Accepted', 'Accepted with warnings'] + (
+            [] if accepted_only else ['Rejected', 'Clearance switched off', 'Duplicate']
+        )
+        with _own_connection() as db:
+            rows = db.sql(
+                'select status from `tabZATCA Integration Log` where invoice_additional_fields_reference = %s '
+                'and status in %s order by creation asc',
+                (self.name, tuple(final)),
+            )
+        statuses = [r[0] for r in rows]
+        accepted = [x for x in statuses if x in ('Accepted', 'Accepted with warnings')]
+        if accepted:
+            return accepted[-1]
+        if not statuses or self.integration_status == 'Duplicate':
+            return None  # nothing recorded, or already the recorded state
+        return statuses[-1]
 
     def _set_branch_details(self, invoice: SalesInvoice | POSInvoice | PaymentEntry):
         if invoice.branch:
@@ -682,6 +730,47 @@ def fix_rejection(id: str):
         frappe.utils.background_jobs.enqueue(_submit_additional_fields, doc=new_siaf, enqueue_after_commit=True)
 
     frappe.msgprint(ft('Created $link', link=get_link_to_form('Sales Invoice Additional Fields', new_siaf.name)))
+
+
+def _journal_answer(log: 'ZATCAIntegrationLog') -> None:
+    """ROCA (G5): write ZATCA's answer on a SEPARATE database connection and commit it at once.
+
+    The answer (status code, ZATCA's message, for clearance the cleared XML) arrives in the middle of a transaction
+    that still saves and submits this record. If that transaction is lost (worker terminated, deadlock, database
+    failure, a concurrent change), the answer used to be lost with it: the next attempt then only gets "Duplicate"
+    without the cleared XML. Recorded here, it survives; `_recorded_final_answer` applies it on the next run."""
+    log.set_new_name()
+    log.creation = log.modified = now_datetime()
+    log.owner = log.modified_by = frappe.session.user
+    log.docstatus = 0
+    values = log.get_valid_dict(convert_dates_to_str=True)
+    columns = list(values)
+    with _own_connection() as db:
+        db.sql(
+            'insert into `tabZATCA Integration Log` ({}) values ({})'.format(
+                ', '.join(f'`{c}`' for c in columns), ', '.join(['%s'] * len(columns))
+            ),
+            [values[c] for c in columns],
+        )
+        db.commit()
+
+
+@contextmanager
+def _own_connection():
+    """A second connection to this site's database, with the same credentials as `frappe.db` (in memory)."""
+    db = frappe.db.__class__(
+        host=frappe.db.host,
+        port=frappe.db.port,
+        user=frappe.db.user,
+        password=frappe.db.password,
+        cur_db_name=frappe.db.cur_db_name,
+        socket=getattr(frappe.db, 'socket', None),
+    )
+    db.connect()
+    try:
+        yield db
+    finally:
+        db.close()
 
 
 def _get_integration_status(code: int) -> ZatcaIntegrationStatus:
