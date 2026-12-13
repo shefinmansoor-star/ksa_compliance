@@ -331,6 +331,7 @@ class SalesInvoiceAdditionalFields(Document):
         # ROCA (G5): ZATCA's answers are recorded durably the moment they arrive (`_journal_answer`). If an earlier
         # attempt received a final answer but its transaction was lost (worker killed, database failure, conflict),
         # apply that answer now instead of sending again: a repeat would only get "Duplicate" without the cleared XML.
+        self.flags.roca_fatoora_server = settings.fatoora_server  # the environment answers are bound to
         answered = self._recorded_final_answer()
         if answered:
             integration_status = answered
@@ -582,6 +583,7 @@ class SalesInvoiceAdditionalFields(Document):
                     # ROCA (G5): the signed invoice this answer belongs to (identity, not time)
                     'invoice_uuid': self.uuid,
                     'invoice_hash': self.invoice_hash,
+                    'fatoora_server': self.flags.get('roca_fatoora_server'),
                     'zatca_message': zatca_message,
                     'status': integration_status,
                     'zatca_status': zatca_status,
@@ -594,15 +596,16 @@ class SalesInvoiceAdditionalFields(Document):
             # (a journalled one would outlive the rollback and meet the next real invoice of the same name).
             integration_doc.insert(ignore_permissions=True)
             return
+        integration_doc.flags.roca_answer = True  # written by ksa_compliance itself (ZATCAIntegrationLog.validate)
         try:
             journalled = _journal_answer(integration_doc)
         except Exception:
             journalled = False
+            frappe.log_error(title='ZATCA answer not recorded durably', reference_doctype=self.doctype,
+                             reference_name=self.name)
         if not journalled:
             # The separate connection failed before the answer was stored: record it in this transaction as before
             # (not durable).
-            frappe.log_error(title='ZATCA answer not recorded durably', reference_doctype=self.doctype,
-                             reference_name=self.name)
             integration_doc.name = None
             integration_doc.insert(ignore_permissions=True)
 
@@ -610,7 +613,8 @@ class SalesInvoiceAdditionalFields(Document):
         """The final answer ZATCA already gave THIS signed invoice (recorded durably), if it was never applied.
 
         Identity, not time: an answer counts only if it was logged for this record AND this signed invoice's UUID
-        AND invoice hash (stored with every answer since this change; older logs never count). A record of the
+        AND invoice hash AND the ZATCA environment now configured (stored with every answer since this change; older
+        logs, and logs written outside ksa_compliance, never count). A record of the
         same name can return after a rollback (compliance check, test, failed submission) with another signed
         invoice: its answers carry another UUID / hash. As further checks, the log must be newer than the record,
         and ZATCA's own answer must not name another hash or cleared invoice.
@@ -619,8 +623,10 @@ class SalesInvoiceAdditionalFields(Document):
         "Duplicate" for the same invoice."""
         if self.is_compliance_mode or self.integration_status not in ('Ready For Batch', 'Resend', 'Duplicate'):
             return None
-        if not self.creation or not self.uuid or not self.invoice_hash:
+        if not self.creation or not self.uuid or not self.invoice_hash or not self.flags.get('roca_fatoora_server'):
             return None
+        if not frappe.db.has_column('ZATCA Integration Log', 'fatoora_server'):
+            return None  # not migrated yet: behave as upstream (send)
         final = ['Accepted', 'Accepted with warnings'] + (
             [] if accepted_only else ['Rejected', 'Clearance switched off', 'Duplicate']
         )
@@ -628,8 +634,15 @@ class SalesInvoiceAdditionalFields(Document):
             rows = db.sql(
                 'select status, zatca_message from `tabZATCA Integration Log` '
                 'where invoice_additional_fields_reference = %s and invoice_uuid = %s and invoice_hash = %s '
-                'and status in %s and creation >= %s order by creation asc',
-                (self.name, self.uuid, self.invoice_hash, tuple(final), self.creation),
+                'and fatoora_server = %s and status in %s and creation >= %s order by creation asc',
+                (
+                    self.name,
+                    self.uuid,
+                    self.invoice_hash,
+                    self.flags.roca_fatoora_server,
+                    tuple(final),
+                    self.creation,
+                ),
             )
         statuses = [status for status, message in rows if _answer_matches(message, self.uuid, self.invoice_hash)]
         accepted = [x for x in statuses if x in ('Accepted', 'Accepted with warnings')]

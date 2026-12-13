@@ -29,7 +29,10 @@ Modified files:
 1. `ksa_compliance/doctype/sales_invoice_additional_fields/sales_invoice_additional_fields.py`. The handling of ZATCA's answers changes as follows:
    - Each answer is written to the Integration Log on a separate database connection and committed at once. If the transaction that applies the answer is lost, the answer is kept.
    - A later attempt applies a kept final answer instead of sending the invoice again.
-   - An answer applies only to the signed invoice it answered: same record, invoice UUID and invoice hash.
+   - An answer applies only to the signed invoice it answered: same record, invoice UUID, invoice hash and ZATCA environment.
    - Compliance checks keep their answers in their own, rolled-back transaction.
-2. `ksa_compliance/doctype/zatca_integration_log/` (`zatca_integration_log.json` and `.py`): two read-only fields, `invoice_uuid` and `invoice_hash`, which identify the signed invoice an answer belongs to. Installing this branch needs `bench migrate`.
+2. `ksa_compliance/doctype/zatca_integration_log/` (`zatca_integration_log.json` and `.py`):
+   - Three read-only fields: `invoice_uuid`, `invoice_hash` and `fatoora_server`. They identify the signed invoice an answer belongs to and the environment that gave it.
+   - The fields are cleared on any log that ksa_compliance did not write itself, for example from a form, REST or Data Import.
+   - Installing this branch needs `bench migrate`. Until then, invoices are sent as upstream does.
 
