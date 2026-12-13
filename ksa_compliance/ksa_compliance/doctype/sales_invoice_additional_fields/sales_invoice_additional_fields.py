@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import html
+import json
 import uuid
 from contextlib import contextmanager
 from io import BytesIO
@@ -585,32 +586,46 @@ class SalesInvoiceAdditionalFields(Document):
                 }
             ),
         )
+        if self.is_compliance_mode:
+            # Compliance checks run on real numbers and are rolled back on purpose: their answers must go with them
+            # (a journalled one would outlive the rollback and meet the next real invoice of the same name).
+            integration_doc.insert(ignore_permissions=True)
+            return
         try:
-            _journal_answer(integration_doc)
+            journalled = _journal_answer(integration_doc)
         except Exception:
-            # The separate connection failed: record it in this transaction as before (not durable).
+            journalled = False
+        if not journalled:
+            # The separate connection failed before the answer was stored: record it in this transaction as before
+            # (not durable).
             frappe.log_error(title='ZATCA answer not recorded durably', reference_doctype=self.doctype,
                              reference_name=self.name)
+            integration_doc.name = None
             integration_doc.insert(ignore_permissions=True)
 
     def _recorded_final_answer(self, accepted_only: bool = False) -> Optional[str]:
-        """The final answer ZATCA already gave this record (recorded durably), if it was never applied to it.
+        """The final answer ZATCA already gave THIS record (recorded durably), if it was never applied to it.
 
         Read on a separate connection (the latest committed answers, no locks): this transaction's snapshot may
-        predate them. Accepted answers come first: an acceptance (with the cleared XML) outranks a later
-        "Duplicate" for the same invoice. "Corrected" records were re-generated: earlier answers never apply."""
-        if self.integration_status not in ('Ready For Batch', 'Resend', 'Duplicate'):
+        predate them. Only answers recorded after this record was created count: a record of the same name that
+        was rolled back (compliance check, test, failed submission) left answers that belong to another signed
+        invoice. An answer carrying a cleared invoice must carry this record's UUID. Accepted answers come first:
+        an acceptance (with the cleared XML) outranks a later "Duplicate" for the same invoice."""
+        if self.is_compliance_mode or self.integration_status not in ('Ready For Batch', 'Resend', 'Duplicate'):
+            return None
+        if not self.creation or not self.uuid:
             return None
         final = ['Accepted', 'Accepted with warnings'] + (
             [] if accepted_only else ['Rejected', 'Clearance switched off', 'Duplicate']
         )
         with _own_connection() as db:
             rows = db.sql(
-                'select status from `tabZATCA Integration Log` where invoice_additional_fields_reference = %s '
-                'and status in %s order by creation asc',
-                (self.name, tuple(final)),
+                'select status, zatca_message from `tabZATCA Integration Log` '
+                'where invoice_additional_fields_reference = %s and status in %s and creation >= %s '
+                'order by creation asc',
+                (self.name, tuple(final), self.creation),
             )
-        statuses = [r[0] for r in rows]
+        statuses = [status for status, message in rows if _answer_matches(message, self.uuid, self.invoice_hash)]
         accepted = [x for x in statuses if x in ('Accepted', 'Accepted with warnings')]
         if accepted:
             return accepted[-1]
@@ -732,27 +747,74 @@ def fix_rejection(id: str):
     frappe.msgprint(ft('Created $link', link=get_link_to_form('Sales Invoice Additional Fields', new_siaf.name)))
 
 
-def _journal_answer(log: 'ZATCAIntegrationLog') -> None:
+def _answer_matches(zatca_message: Optional[str], record_uuid: str, record_hash: Optional[str]) -> bool:
+    """False when the answer names ANOTHER signed invoice: ZATCA's invoiceHash differs from this record's hash, or
+    its cleared invoice carries another UUID. An answer without either (errors, plain text) is this record's."""
+    try:
+        data = json.loads(zatca_message or '{}')
+    except ValueError:
+        return True
+    if not isinstance(data, dict):
+        return True
+    answered_hash = data.get('invoiceHash')
+    if answered_hash and record_hash and answered_hash != record_hash:
+        return False
+    cleared = data.get('clearedInvoice')
+    if not cleared:
+        return True
+    try:
+        xml = base64.b64decode(cleared).decode('utf-8', 'replace')
+    except (ValueError, TypeError):
+        return False
+    return f'>{record_uuid}<' in xml
+
+
+def _journal_answer(log: 'ZATCAIntegrationLog') -> bool:
     """ROCA (G5): write ZATCA's answer on a SEPARATE database connection and commit it at once.
 
     The answer (status code, ZATCA's message, for clearance the cleared XML) arrives in the middle of a transaction
     that still saves and submits this record. If that transaction is lost (worker terminated, deadlock, database
     failure, a concurrent change), the answer used to be lost with it: the next attempt then only gets "Duplicate"
-    without the cleared XML. Recorded here, it survives; `_recorded_final_answer` applies it on the next run."""
-    log.set_new_name()
+    without the cleared XML. Recorded here, it survives; `_recorded_final_answer` applies it on the next run.
+
+    The log is named as upstream (`log-<invoice>-<n>`), counted on the separate connection (committed logs; this
+    transaction's snapshot may miss some) and the next number is tried if a concurrent sender took it.
+    Returns True once the row is committed; False if it never was (the caller records it in its transaction).
+    Errors after the commit (closing the connection) are not failures."""
     log.creation = log.modified = now_datetime()
     log.owner = log.modified_by = frappe.session.user
     log.docstatus = 0
-    values = log.get_valid_dict(convert_dates_to_str=True)
-    columns = list(values)
-    with _own_connection() as db:
-        db.sql(
-            'insert into `tabZATCA Integration Log` ({}) values ({})'.format(
-                ', '.join(f'`{c}`' for c in columns), ', '.join(['%s'] * len(columns))
-            ),
-            [values[c] for c in columns],
-        )
-        db.commit()
+    committed = False
+    try:
+        with _own_connection() as db:
+            count = db.sql(
+                'select count(*) from `tabZATCA Integration Log` where invoice_reference = %s',
+                (log.invoice_reference,),
+            )[0][0]
+            for attempt in range(1, 6):
+                log.name = f'log-{log.invoice_reference}-{count + attempt}'
+                values = log.get_valid_dict(convert_dates_to_str=True)
+                columns = list(values)
+                try:
+                    db.sql(
+                        'insert into `tabZATCA Integration Log` ({}) values ({})'.format(
+                            ', '.join(f'`{c}`' for c in columns), ', '.join(['%s'] * len(columns))
+                        ),
+                        [values[c] for c in columns],
+                    )
+                except Exception as e:
+                    if not db.is_primary_key_violation(e):
+                        raise
+                    db.rollback()
+                    continue
+                db.commit()
+                committed = True
+                return True
+            return False
+    except Exception:
+        if committed:
+            return True
+        raise
 
 
 @contextmanager
