@@ -579,6 +579,9 @@ class SalesInvoiceAdditionalFields(Document):
                     'invoice_doctype': self.invoice_doctype,
                     'invoice_reference': self.sales_invoice,
                     'invoice_additional_fields_reference': self.name,
+                    # ROCA (G5): the signed invoice this answer belongs to (identity, not time)
+                    'invoice_uuid': self.uuid,
+                    'invoice_hash': self.invoice_hash,
                     'zatca_message': zatca_message,
                     'status': integration_status,
                     'zatca_status': zatca_status,
@@ -604,16 +607,19 @@ class SalesInvoiceAdditionalFields(Document):
             integration_doc.insert(ignore_permissions=True)
 
     def _recorded_final_answer(self, accepted_only: bool = False) -> Optional[str]:
-        """The final answer ZATCA already gave THIS record (recorded durably), if it was never applied to it.
+        """The final answer ZATCA already gave THIS signed invoice (recorded durably), if it was never applied.
 
+        Identity, not time: an answer counts only if it was logged for this record AND this signed invoice's UUID
+        AND invoice hash (stored with every answer since this change; older logs never count). A record of the
+        same name can return after a rollback (compliance check, test, failed submission) with another signed
+        invoice: its answers carry another UUID / hash. As further checks, the log must be newer than the record,
+        and ZATCA's own answer must not name another hash or cleared invoice.
         Read on a separate connection (the latest committed answers, no locks): this transaction's snapshot may
-        predate them. Only answers recorded after this record was created count: a record of the same name that
-        was rolled back (compliance check, test, failed submission) left answers that belong to another signed
-        invoice. An answer carrying a cleared invoice must carry this record's UUID. Accepted answers come first:
-        an acceptance (with the cleared XML) outranks a later "Duplicate" for the same invoice."""
+        predate them. Accepted answers come first: an acceptance (with the cleared XML) outranks a later
+        "Duplicate" for the same invoice."""
         if self.is_compliance_mode or self.integration_status not in ('Ready For Batch', 'Resend', 'Duplicate'):
             return None
-        if not self.creation or not self.uuid:
+        if not self.creation or not self.uuid or not self.invoice_hash:
             return None
         final = ['Accepted', 'Accepted with warnings'] + (
             [] if accepted_only else ['Rejected', 'Clearance switched off', 'Duplicate']
@@ -621,9 +627,9 @@ class SalesInvoiceAdditionalFields(Document):
         with _own_connection() as db:
             rows = db.sql(
                 'select status, zatca_message from `tabZATCA Integration Log` '
-                'where invoice_additional_fields_reference = %s and status in %s and creation >= %s '
-                'order by creation asc',
-                (self.name, tuple(final), self.creation),
+                'where invoice_additional_fields_reference = %s and invoice_uuid = %s and invoice_hash = %s '
+                'and status in %s and creation >= %s order by creation asc',
+                (self.name, self.uuid, self.invoice_hash, tuple(final), self.creation),
             )
         statuses = [status for status, message in rows if _answer_matches(message, self.uuid, self.invoice_hash)]
         accepted = [x for x in statuses if x in ('Accepted', 'Accepted with warnings')]

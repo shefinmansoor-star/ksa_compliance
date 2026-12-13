@@ -17,7 +17,9 @@ class ZATCAIntegrationLog(Document):
         e_invoice_file: DF.Attach | None
         invoice_additional_fields_reference: DF.Link
         invoice_doctype: DF.Literal['Sales Invoice', 'POS Invoice', 'Payment Entry']
+        invoice_hash: DF.Data | None
         invoice_reference: DF.DynamicLink
+        invoice_uuid: DF.Data | None
         status: DF.Literal[
             '',
             'Pending',

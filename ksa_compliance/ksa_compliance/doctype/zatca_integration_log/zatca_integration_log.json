@@ -9,6 +9,8 @@
   "invoice_reference",
   "column_break_zzuv",
   "invoice_additional_fields_reference",
+  "invoice_uuid",
+  "invoice_hash",
   "section_break_iwip",
   "e_invoice_file",
   "status",
@@ -95,11 +97,25 @@
    "label": "ZATCA HTTP Status Code",
    "read_only": 1,
    "search_index": 1
+  },
+  {
+   "description": "ROCA (G5): UUID of the signed invoice this answer belongs to",
+   "fieldname": "invoice_uuid",
+   "fieldtype": "Data",
+   "label": "Invoice UUID",
+   "read_only": 1
+  },
+  {
+   "description": "ROCA (G5): hash of the signed invoice this answer belongs to",
+   "fieldname": "invoice_hash",
+   "fieldtype": "Data",
+   "label": "Invoice Hash",
+   "read_only": 1
   }
  ],
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2025-10-01 19:31:34.016878",
+ "modified": "2026-12-13 14:00:00.000000",
  "modified_by": "Administrator",
  "module": "KSA Compliance",
  "name": "ZATCA Integration Log",
