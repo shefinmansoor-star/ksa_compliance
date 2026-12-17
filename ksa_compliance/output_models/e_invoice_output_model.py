@@ -948,7 +948,12 @@ class Einvoice:
         )
         rounding_adjustment = 0
         if self.sales_invoice_doc.doctype != 'Payment Entry':
-            rounding_adjustment = self.sales_invoice_doc.rounding_adjustment
+            rounding_adjustment = self.sales_invoice_doc.rounding_adjustment or 0
+            # ROCA fork: a credit note is stated in POSITIVE amounts here, but ERPNext signs a return's rounding
+            # negative. Added as is, PayableAmount (and the QR total) fell below the credit actually posted:
+            # 109.65 + (-0.35) = 109.30 reported against 110.00 in the ledger. State it in the note's own sign.
+            if self.sales_invoice_doc.get('is_return'):
+                rounding_adjustment = -rounding_adjustment
 
         self.result['invoice']['payable_amount'] = self.result['invoice']['grand_total'] + rounding_adjustment
         self.result['invoice']['rounding_adjustment'] = rounding_adjustment
